@@ -42,6 +42,7 @@ extension UserDefaults {
 enum RecordingState {
     case idle
     case recording
+    case paused
     case transcribing
 }
 
@@ -57,6 +58,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var realtimeMode: RealtimeVoiceMode?
     private var realtimeMenuItem: NSMenuItem!
     private let maxSavedRecordings = 3
+    private var pauseRecordingItem: NSMenuItem?
+    private var finishRecordingItem: NSMenuItem?
+    private var cancelRecordingItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
@@ -131,10 +135,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+        pauseRecordingItem = NSMenuItem(title: "Pause Recording", action: #selector(togglePauseRecording), keyEquivalent: "")
+        finishRecordingItem = NSMenuItem(title: "Finish Recording", action: #selector(finishRecording), keyEquivalent: "")
+        cancelRecordingItem = NSMenuItem(title: "Cancel Recording", action: #selector(cancelRecording), keyEquivalent: "")
+        for (index, item) in [pauseRecordingItem!, finishRecordingItem!, cancelRecordingItem!].enumerated() {
+            item.target = self
+            menu.insertItem(item, at: index + 3)
+        }
+        menu.insertItem(.separator(), at: 6)
         statusItem.menu = menu
+        updateStatusIcon()
     }
 
     @objc private func toggleRealtimeMode() {
+        guard state == .idle else { return }
         if let mode = realtimeMode {
             mode.stop()
             realtimeMode = nil
@@ -197,6 +211,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 floatingButton?.show()
             }
+            floatingButton?.updateState(state)
+            if let mode = realtimeMode { updateRealtimeUI(mode.currentState) }
         } else {
             floatingButton?.hide()
         }
@@ -636,14 +652,49 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         debugLog("Hotkey \(savedHotkeyDisplay()) registered successfully")
     }
 
-    private func cancelRecording() {
-        guard state == .recording, let recorder = audioRecorder else { return }
+    @objc private func cancelRecording() {
+        guard state == .recording || state == .paused, let recorder = audioRecorder else { return }
         _ = recorder.stopRecording()
         unmuteSystemAudio()
         unregisterEscapeKey()
         state = .idle
         updateStatusIcon()
-        debugLog("Recording cancelled by Escape")
+        debugLog("Recording cancelled")
+    }
+
+    @objc func togglePauseRecording() {
+        guard let recorder = audioRecorder else { return }
+        switch state {
+        case .recording:
+            recorder.pauseRecording()
+            state = .paused
+            updateStatusIcon()
+            unmuteSystemAudio()
+            debugLog("Recording paused; captured audio retained")
+        case .paused:
+            muteSystemAudio()
+            do {
+                try recorder.resumeRecording()
+                state = .recording
+                updateStatusIcon()
+                debugLog("Recording resumed; original injection target retained")
+            } catch {
+                unmuteSystemAudio()
+                debugLog("Failed to resume recording: \(error)")
+                let alert = NSAlert()
+                alert.messageText = "Unable to resume recording"
+                alert.informativeText =
+                    "Your recorded audio is still saved. Try Resume again, or choose Finish Recording to transcribe what you have already said.\n\n\(error.localizedDescription)"
+                alert.runModal()
+            }
+        case .idle, .transcribing:
+            break
+        }
+    }
+
+    @objc private func finishRecording() {
+        guard state == .recording || state == .paused else { return }
+        stopRecordingAndTranscribe()
     }
 
     func stopTTS() {
@@ -797,9 +848,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = "🎤"
         case .recording:
             button.title = "🔴"
+        case .paused:
+            button.title = "⏸"
         case .transcribing:
             button.title = "⏳"
         }
+        let hasRecording = state == .recording || state == .paused
+        pauseRecordingItem?.title = state == .paused ? "Resume Recording" : "Pause Recording"
+        pauseRecordingItem?.isHidden = !hasRecording
+        finishRecordingItem?.isHidden = !hasRecording
+        cancelRecordingItem?.isHidden = !hasRecording
+        realtimeMenuItem?.isHidden = state != .idle
         floatingButton?.updateState(state)
     }
 
@@ -815,7 +874,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         switch state {
         case .idle:
             startRecording()
-        case .recording:
+        case .recording, .paused:
             stopRecordingAndTranscribe()
         case .transcribing:
             break
@@ -1162,6 +1221,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
+        if state == .recording || state == .paused {
+            cancelRecording()
+        }
         NSApplication.shared.terminate(nil)
     }
 }
@@ -1170,6 +1232,8 @@ class AudioRecorder {
     private var audioEngine: AVAudioEngine?
     private var outputFile: AVAudioFile?
     private var outputURL: URL
+    private let captureLock = NSLock()
+    private var acceptingAudio = false
 
     init() {
         outputURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("voiceinput_recording.wav")
@@ -1204,7 +1268,10 @@ class AudioRecorder {
         outputFile = try AVAudioFile(forWriting: outputURL, settings: wavFormat.settings)
 
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let self = self, let file = self.outputFile else { return }
+            guard let self = self else { return }
+            self.captureLock.lock()
+            defer { self.captureLock.unlock() }
+            guard self.acceptingAudio, let file = self.outputFile else { return }
 
             let frameCount = AVAudioFrameCount(
                 Double(buffer.frameLength) * targetFormat.sampleRate / inputFormat.sampleRate
@@ -1225,13 +1292,45 @@ class AudioRecorder {
         engine.prepare()
         try engine.start()
         self.audioEngine = engine
+        captureLock.lock()
+        acceptingAudio = true
+        captureLock.unlock()
+    }
+
+    func pauseRecording() {
+        captureLock.lock()
+        acceptingAudio = false
+        let frames = outputFile?.length ?? 0
+        captureLock.unlock()
+        // Never hold the capture lock while calling engine control methods.
+        audioEngine?.pause()
+        debugLog("[Recorder] paused at \(frames) frames")
+    }
+
+    func resumeRecording() throws {
+        guard let engine = audioEngine else {
+            throw NSError(domain: "VoiceInput", code: 4, userInfo: [NSLocalizedDescriptionKey: "No recording to resume"])
+        }
+        try engine.start()
+        captureLock.lock()
+        acceptingAudio = true
+        let frames = outputFile?.length ?? 0
+        captureLock.unlock()
+        debugLog("[Recorder] resumed at \(frames) frames")
     }
 
     func stopRecording() -> URL {
+        captureLock.lock()
+        acceptingAudio = false
+        captureLock.unlock()
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
+        captureLock.lock()
+        let frames = outputFile?.length ?? 0
         outputFile = nil
+        captureLock.unlock()
+        debugLog("[Recorder] finished with \(frames) frames")
         return outputURL
     }
 }
@@ -1241,6 +1340,8 @@ class FloatingRecordButton {
     private var button: DraggableButton!
     private weak var delegate: AppDelegate?
     private var trackingTimer: Timer?
+    private var pauseButton: NSButton!
+    private var recordingState: RecordingState = .idle
 
     init(delegate: AppDelegate) {
         self.delegate = delegate
@@ -1249,8 +1350,9 @@ class FloatingRecordButton {
     }
 
     private func setupPanel() {
-        let size = CGFloat(UserDefaults.standard.double(forKey: "floatingButtonSize") > 0
-            ? UserDefaults.standard.double(forKey: "floatingButtonSize") : 100)
+        let size = CGFloat(
+            UserDefaults.standard.double(forKey: "floatingButtonSize") > 0
+                ? UserDefaults.standard.double(forKey: "floatingButtonSize") : 100)
 
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: size, height: size),
@@ -1272,6 +1374,13 @@ class FloatingRecordButton {
         }
         panel.contentView?.addSubview(dragButton)
         button = dragButton
+        pauseButton = NSButton(title: "", target: delegate, action: #selector(AppDelegate.togglePauseRecording))
+        pauseButton.bezelStyle = .rounded
+        pauseButton.controlSize = .small
+        pauseButton.font = .systemFont(ofSize: 11)
+        pauseButton.imagePosition = .imageLeading
+        pauseButton.isHidden = true
+        panel.contentView?.addSubview(pauseButton)
 
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         panel.setFrameOrigin(NSPoint(x: screen.maxX - 120, y: screen.maxY - 120))
@@ -1279,15 +1388,39 @@ class FloatingRecordButton {
     }
 
     func updateState(_ state: RecordingState) {
+        recordingState = state
         switch state {
         case .idle:
             button.title = "🎤"
         case .recording:
             button.title = "🔴"
+        case .paused:
+            button.title = "⏸"
         case .transcribing:
             button.title = "⏳"
         }
+        let hasRecording = state == .recording || state == .paused
+        pauseButton.isHidden = !hasRecording
+        let label = state == .paused ? "Resume Recording" : "Pause Recording"
+        pauseButton.image = NSImage(systemSymbolName: state == .paused ? "play.fill" : "pause.fill", accessibilityDescription: label)
+        pauseButton.toolTip = label
+        pauseButton.setAccessibilityLabel(label)
+        button.toolTip = hasRecording ? "Finish Recording" : "Start Recording"
+        layoutControls(size: button.frame.width)
         button.needsDisplay = true
+    }
+
+    private func layoutControls(size: CGFloat) {
+        let rowHeight: CGFloat = pauseButton.isHidden ? 0 : 30
+        var frame = NSRect(x: panel.frame.minX, y: panel.frame.maxY - size - rowHeight, width: size, height: size + rowHeight)
+        if let screen = panel.screen ?? NSScreen.main {
+            frame.origin.x = max(screen.visibleFrame.minX, min(frame.minX, screen.visibleFrame.maxX - frame.width))
+            frame.origin.y = max(screen.visibleFrame.minY, min(frame.minY, screen.visibleFrame.maxY - frame.height))
+        }
+        panel.setFrame(frame, display: true)
+        button.frame = NSRect(x: 0, y: rowHeight, width: size, height: size)
+        pauseButton.frame = NSRect(x: 0, y: 1, width: size, height: 26)
+        pauseButton.title = size >= 80 ? (recordingState == .paused ? "Resume" : "Pause") : ""
     }
 
     func show() {
@@ -1304,12 +1437,9 @@ class FloatingRecordButton {
     }
 
     func resize(by delta: CGFloat) {
-        var size = panel.frame.size.width + delta
-        size = max(30, min(200, size))
+        let size = max(30, min(200, button.frame.width + delta))
         UserDefaults.standard.set(Double(size), forKey: "floatingButtonSize")
-        let origin = panel.frame.origin
-        panel.setFrame(NSRect(x: origin.x, y: origin.y, width: size, height: size), display: true)
-        button.frame = NSRect(x: 0, y: 0, width: size, height: size)
+        layoutControls(size: size)
         button.needsDisplay = true
     }
 
@@ -1347,8 +1477,8 @@ class FloatingRecordButton {
         guard size.width > 0 else { return }
 
         let screenHeight = NSScreen.main?.frame.height ?? 900
-        let x = position.x + size.width - 54
-        let y = screenHeight - position.y - 60
+        let x = position.x + size.width - panel.frame.width - 10
+        let y = screenHeight - position.y - panel.frame.height - 10
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 }
