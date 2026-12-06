@@ -128,6 +128,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
         menu.addItem(NSMenuItem.separator())
+        let fixMicMenuItem = NSMenuItem(title: "Fix Microphone (restart audio)", action: #selector(fixMicrophone), keyEquivalent: "")
+        fixMicMenuItem.target = self
+        menu.addItem(fixMicMenuItem)
+        menu.addItem(NSMenuItem.separator())
         realtimeMenuItem = NSMenuItem(title: "Realtime Voice Mode", action: #selector(toggleRealtimeMode), keyEquivalent: "r")
         realtimeMenuItem.target = self
         menu.addItem(realtimeMenuItem)
@@ -1216,6 +1220,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
                     NSWorkspace.shared.open(url)
                 }
+            }
+        }
+    }
+
+    @objc private func fixMicrophone() {
+        let alert = NSAlert()
+        alert.messageText = "Restart system audio?"
+        alert.informativeText = "This briefly interrupts audio for all apps and requires your administrator password. Finish or cancel any recording first."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Restart Audio")
+        guard state == .idle, realtimeMode == nil, alert.runModal() == .alertSecondButtonReturn else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", "do shell script \"/usr/bin/killall coreaudiod\" with administrator privileges"]
+            do {
+                try process.run()
+                process.waitUntilExit()
+                debugLog("Audio reset exited with status \(process.terminationStatus)")
+            } catch {
+                debugLog("Audio reset failed: \(error)")
             }
         }
     }
