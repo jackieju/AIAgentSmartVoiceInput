@@ -61,6 +61,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var pauseRecordingItem: NSMenuItem?
     private var finishRecordingItem: NSMenuItem?
     private var cancelRecordingItem: NSMenuItem?
+    private var lastTranscriptWindow: NSWindow?
+    private var lastTranscriptTextView: NSTextView?
+    private var lastTranscriptCopyButton: NSButton?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
@@ -127,6 +130,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
+        let transcriptItem = NSMenuItem(title: "Last Transcription...", action: #selector(showLastTranscription), keyEquivalent: "")
+        transcriptItem.target = self
+        menu.addItem(transcriptItem)
         menu.addItem(NSMenuItem.separator())
         let fixMicMenuItem = NSMenuItem(title: "Fix Microphone (restart audio)", action: #selector(fixMicrophone), keyEquivalent: "")
         fixMicMenuItem.target = self
@@ -1126,6 +1132,59 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
+    @objc private func showLastTranscription() {
+        if lastTranscriptWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 560, height: 340), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "Last Transcription"
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 340, height: 220)
+            let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: 528, height: 268))
+            scroll.autoresizingMask = [.width, .height]
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let textView = NSTextView(frame: scroll.contentView.bounds)
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.isRichText = false
+            textView.isVerticallyResizable = true
+            textView.isHorizontallyResizable = false
+            textView.autoresizingMask = [.width]
+            textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
+            textView.textContainer?.widthTracksTextView = true
+            textView.textContainerInset = NSSize(width: 10, height: 10)
+            textView.font = .systemFont(ofSize: 14)
+            scroll.documentView = textView
+            window.contentView?.addSubview(scroll)
+            let copy = NSButton(title: "Copy", target: self, action: #selector(copyLastTranscription))
+            copy.bezelStyle = .rounded
+            copy.frame = NSRect(x: 444, y: 14, width: 100, height: 28)
+            copy.autoresizingMask = [.minXMargin]
+            window.contentView?.addSubview(copy)
+            lastTranscriptTextView = textView
+            lastTranscriptCopyButton = copy
+            lastTranscriptWindow = window
+            window.center()
+        }
+        refreshLastTranscription()
+        lastTranscriptWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func refreshLastTranscription() {
+        let text = UserDefaults.standard.string(forKey: "lastTranscription") ?? ""
+        lastTranscriptTextView?.string = text.isEmpty ? "No transcription yet." : text
+        lastTranscriptTextView?.textColor = text.isEmpty ? .secondaryLabelColor : .labelColor
+        lastTranscriptCopyButton?.isEnabled = !text.isEmpty
+    }
+
+    @objc private func copyLastTranscription() {
+        guard let text = UserDefaults.standard.string(forKey: "lastTranscription"), !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     private func injectText(_ text: String) {
         injectTextToTarget(text, target: nil)
     }
@@ -1143,6 +1202,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func injectTextToTarget(_ text: String, target: String?) {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            UserDefaults.standard.set(text, forKey: "lastTranscription")
+            DispatchQueue.main.async { [weak self] in self?.refreshLastTranscription() }
+        }
         debugLog("Injecting text: \(text), target: \(target ?? "default")")
 
         // ctl symlink presence = TTS player is paused at a code block waiting for skip signal
